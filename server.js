@@ -3344,7 +3344,10 @@ app.post('/api/clicker-login', async (req, res) => {
     if (!app_version || isVersionOlder(app_version, requiredVersion)) {
       return res.status(403).json({
         status: 'error',
-        message: `Your AutoClicker app is outdated (${app_version ? 'v' + app_version : 'Old version'}). Download from the Instagram admin link.`
+        isUpdateRequired: true,
+        latestVersion: requiredVersion,
+        apkUrl: config.apkUrl || 'https://playstore-website-one.vercel.app/autoclicker.apk',
+        message: `Your AutoClicker app is outdated (${app_version ? 'v' + app_version : 'Old version'}). Please update to v${requiredVersion} to continue.`
       });
     }
 
@@ -3477,7 +3480,8 @@ app.post('/api/clicker-profile', async (req, res) => {
       return res.status(200).json({
         status: 'update_required',
         latestVersion: requiredVersion,
-        message: `Your AutoClicker app is outdated (v${effectiveVersion}). Download from the Instagram admin link.`
+        apkUrl: config.apkUrl || 'https://playstore-website-one.vercel.app/autoclicker.apk',
+        message: `Your AutoClicker app is outdated (v${effectiveVersion}). Please update to v${requiredVersion} to continue.`
       });
     }
 
@@ -3540,6 +3544,9 @@ app.post('/api/update-clicker-trip', async (req, res) => {
     if (!app_version || isVersionOlder(app_version, requiredVersion)) {
       return res.status(403).json({
         status: 'error',
+        isUpdateRequired: true,
+        latestVersion: requiredVersion,
+        apkUrl: config.apkUrl || 'https://playstore-website-one.vercel.app/autoclicker.apk',
         message: `Outdated AutoClicker app (${app_version ? 'v' + app_version : 'Old version'}). Trip rejected. Please install the latest update (v${requiredVersion}).`
       });
     }
