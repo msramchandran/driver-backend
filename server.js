@@ -139,7 +139,7 @@ const userSchema = new mongoose.Schema({
   isAutoClickerBlocked: { type: Boolean, default: false },
   hasPaidForClicker: { type: Boolean, default: false },
   clickerPaymentScreenshot: { type: String, default: '' },
-  clickerDeviceId: { type: String, default: '' },
+  clickerDeviceId: { type: String, default: null },
   clickerAppVersion: { type: String, default: '1.0.0' },
   clickerDailyTripCount: { type: Number, default: 0 },
   clickerDailyEarnings: { type: Number, default: 0 },
@@ -153,6 +153,17 @@ const userSchema = new mongoose.Schema({
 userSchema.index(
   { autoClickerId: 1 },
   { unique: true, partialFilterExpression: { autoClickerId: { $type: 'string', $gt: '' } } }
+);
+
+// 🔒 Device Binding: Enforce unique index for non-null clickerDeviceId
+// sparse:true + partialFilterExpression → null/empty values இருக்கும் பழைய users-க்கு duplicate error வராது
+userSchema.index(
+  { clickerDeviceId: 1 },
+  {
+    unique: true,
+    sparse: true,
+    partialFilterExpression: { clickerDeviceId: { $type: 'string', $gt: '' } }
+  }
 );
 
 const User = mongoose.model('User', userSchema);
@@ -3226,7 +3237,7 @@ app.put('/api/admin/tutorial-videos/:id/toggle', async (req, res) => {
 // ⚡ AUTO CLICKER APIs
 // =====================================================
 
-// 1. Auto Clicker Login API
+// 1. Auto Clicker Login API — Device Binding (Device ID Locking)
 app.post('/api/clicker-login', async (req, res) => {
   try {
     const { driver_id, device_id, app_version, name, phone } = req.body;
@@ -3240,6 +3251,28 @@ app.post('/api/clicker-login', async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'Device ID is required for login' });
     }
 
+    // ─── STEP 1: Device Conflict Check ───────────────────────────────────────
+    // இந்த device_id வேற phone-கிட்ட bind ஆகியிருக்கிறதா என check செய்
+    const existingDeviceOwner = await User.findOne({
+      clickerDeviceId: device_id,
+      $and: [
+        { phone: { $ne: inputId } },
+        { autoClickerId: { $ne: inputId } },
+        { uid: { $ne: inputId } }
+      ]
+    });
+
+    if (existingDeviceOwner) {
+      console.log(`[DeviceBinding] CONFLICT: device ${device_id} belongs to phone ${existingDeviceOwner.phone}, attempted login with ${inputId}`);
+      return res.status(403).json({
+        status: 'device_conflict',
+        error: 'இந்த போன் வேற மொபைல் நம்பரில் ஏற்கனவே பதிவாகியுள்ளது.',
+        registeredPhone: existingDeviceOwner.phone || existingDeviceOwner.autoClickerId || '',
+        registeredName: existingDeviceOwner.fullName || 'Driver'
+      });
+    }
+
+    // ─── STEP 2: Find User by Phone ───────────────────────────────────────────
     const is10DigitMobile = /^\d{10}$/.test(inputId);
     let user = null;
 
@@ -3250,12 +3283,12 @@ app.post('/api/clicker-login', async (req, res) => {
       });
 
       if (!user) {
-        // Auto-create new user account in MongoDB
+        // ─── New User: device already confirmed not taken in STEP 1 ───────────
         user = new User({
-          uid: inputId, // Mobile number IS the ID!
+          uid: inputId,
           phone: inputId,
           fullName: inputName || 'Driver',
-          autoClickerId: inputId, // Mobile number itself is the ID!
+          autoClickerId: inputId,
           status: 'active',
           isRegistered: true,
           clickerDeviceId: device_id,
@@ -3264,25 +3297,35 @@ app.post('/api/clicker-login', async (req, res) => {
           isAutoClickerBlocked: false,
           autoClickerTrips: 0
         });
+        console.log(`[DeviceBinding] NEW user created: phone=${inputId}, device=${device_id}`);
       } else {
-        // Existing user: update name if provided
-        if (inputName) {
-          user.fullName = inputName;
+        // ─── Existing User: Device Binding checks ─────────────────────────────
+        const existingDevice = user.clickerDeviceId;
+
+        if (existingDevice && existingDevice !== device_id) {
+          // இந்த phone வேற device-ல் bind ஆகியிருக்கிறது — BLOCK LOGIN
+          console.log(`[DeviceBinding] PHONE CONFLICT: phone=${inputId} bound to device=${existingDevice}, attempted from device=${device_id}`);
+          return res.status(403).json({
+            status: 'phone_conflict',
+            error: 'இந்த மொபைல் நம்பர் வேற கருவியில் (Device) ஏற்கனவே பதிவாகியுள்ளது. உங்கள் போன் மாறியிருந்தால் Admin-ஐ தொடர்பு கொள்ளவும்.'
+          });
         }
-        if (!user.autoClickerId) {
-          user.autoClickerId = inputId;
-        }
-        if (user.status !== 'active') {
-          user.status = 'active';
+
+        // device null/empty அல்லது match → Update name, bind device
+        if (inputName) user.fullName = inputName;
+        if (!user.autoClickerId) user.autoClickerId = inputId;
+        if (user.status !== 'active') user.status = 'active';
+
+        if (!existingDevice) {
+          console.log(`[DeviceBinding] SILENT BIND: phone=${inputId} now bound to device=${device_id}`);
         }
       }
     } else {
-      // Backward Compatibility: Old Driver ID flow (strictly for older app versions)
+      // Backward Compatibility: Old Driver ID flow
       user = await User.findOne({ autoClickerId: inputId });
       if (!user) {
         return res.status(404).json({ status: 'error', message: 'Invalid Auto Clicker ID' });
       }
-
       if (user.status !== 'active') {
         return res.status(403).json({ status: 'error', message: 'Your driver profile is not active. Please contact Admin.' });
       }
@@ -3295,7 +3338,7 @@ app.post('/api/clicker-login', async (req, res) => {
       });
     }
 
-    // Strict version check - Reject old APKs that don't pass required app_version
+    // Strict version check
     const config = await getClickerConfig();
     const requiredVersion = config.latestVersion || '1.0.3';
     if (!app_version || isVersionOlder(app_version, requiredVersion)) {
@@ -3305,17 +3348,12 @@ app.post('/api/clicker-login', async (req, res) => {
       });
     }
 
-    // Single Device Restriction: Force logout previously active device
-    const activeRoom = 'clicker_' + (user.autoClickerId || user.phone || inputId);
-    if (user.clickerDeviceId && user.clickerDeviceId !== device_id) {
-      io.to(activeRoom).emit('forceLogout', { message: 'Logged in from another device. You have been logged out.' });
-    }
-
+    // ─── STEP 3: Save Device Binding & Login ──────────────────────────────────
     user.clickerDeviceId = device_id;
-    if (app_version) {
-      user.clickerAppVersion = app_version;
-    }
+    if (app_version) user.clickerAppVersion = app_version;
     await user.save();
+
+    console.log(`[DeviceBinding] LOGIN OK: phone=${inputId}, device=${device_id}`);
 
     res.status(200).json({ 
       status: 'success', 
@@ -3338,6 +3376,77 @@ app.post('/api/clicker-login', async (req, res) => {
   } catch (error) {
     console.error('Auto Clicker Login Error:', error);
     res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 🔄 Silent Device Sync API — Home Screen-ல் உள்ள பழைய users-க்கு
+// POST /api/sync-device
+// Body: { phone: "9876543210", device_id: "android_id_here" }
+// Response: { action: 'OK' } அல்லது { action: 'FORCE_LOGOUT', message: '...' }
+// ─────────────────────────────────────────────────────────────────────────────
+app.post('/api/sync-device', async (req, res) => {
+  try {
+    const { phone, device_id } = req.body;
+
+    if (!phone || !device_id) {
+      return res.status(400).json({ action: 'FORCE_LOGOUT', message: 'Phone and Device ID are required.' });
+    }
+
+    // User-ஐ phone கொண்டு தேடு
+    const user = await User.findOne({
+      $or: [{ phone: phone }, { autoClickerId: phone }, { uid: phone }]
+    });
+
+    if (!user) {
+      console.log(`[SyncDevice] User not found for phone=${phone} → FORCE_LOGOUT`);
+      return res.status(200).json({ action: 'FORCE_LOGOUT', message: 'உங்கள் account கிடைக்கவில்லை. மீண்டும் Login செய்யவும்.' });
+    }
+
+    const existingDevice = user.clickerDeviceId;
+
+    if (!existingDevice || existingDevice === '' || existingDevice === null) {
+      // Device ID இல்லை — இந்த device_id வேற user கிட்ட இருக்கிறதா?
+      const deviceTakenByOther = await User.findOne({
+        clickerDeviceId: device_id,
+        $and: [
+          { phone: { $ne: phone } },
+          { autoClickerId: { $ne: phone } },
+          { uid: { $ne: phone } }
+        ]
+      });
+
+      if (deviceTakenByOther) {
+        console.log(`[SyncDevice] Device ${device_id} already taken by ${deviceTakenByOther.phone} → FORCE_LOGOUT for ${phone}`);
+        return res.status(200).json({
+          action: 'FORCE_LOGOUT',
+          message: 'இந்த கருவி (Device) வேற account-ல் பதிவாகியுள்ளது. மீண்டும் Login செய்யவும்.'
+        });
+      }
+
+      // இல்லை என்றால் — silent binding
+      user.clickerDeviceId = device_id;
+      await user.save();
+      console.log(`[SyncDevice] Silent bind: phone=${phone} → device=${device_id}`);
+      return res.status(200).json({ action: 'OK' });
+    }
+
+    if (existingDevice === device_id) {
+      // Perfect match — எல்லாம் சரி
+      return res.status(200).json({ action: 'OK' });
+    }
+
+    // Device mismatch — FORCE_LOGOUT
+    console.log(`[SyncDevice] Device mismatch: phone=${phone}, stored=${existingDevice}, current=${device_id} → FORCE_LOGOUT`);
+    return res.status(403).json({
+      action: 'FORCE_LOGOUT',
+      message: 'இந்த app வேற கருவியில் Login ஆகியுள்ளது. தற்போதைய session logout ஆகும்.'
+    });
+
+  } catch (error) {
+    console.error('❌ Sync Device Error:', error);
+    // Server error-ல் user-ஐ logout செய்ய வேண்டாம் — safe fail
+    res.status(200).json({ action: 'OK' });
   }
 });
 
@@ -3504,7 +3613,8 @@ app.get('/api/admin/clicker-users', async (req, res) => {
         dailyEarnings: user.clickerDailyEarnings || 0,
         isDailyLimitActive: false,
         dailyLimitEndTime: 0,
-        isExemptToday: false
+        isExemptToday: false,
+        deviceId: user.clickerDeviceId || null
       };
     });
 
@@ -3669,6 +3779,34 @@ app.post('/api/admin/clicker-users/:driverId/toggle-payment', async (req, res) =
     res.json({ success: true, hasPaidForClicker: user.hasPaidForClicker });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 🔓 Admin API: Reset Device ID — Driver போன் மாற்றினால் Admin reset செய்யலாம்
+// POST /api/admin/clicker-users/:driverId/reset-device-id
+// ─────────────────────────────────────────────────────────────────────────────
+app.post('/api/admin/clicker-users/:driverId/reset-device-id', async (req, res) => {
+  try {
+    const { driverId } = req.params;
+    const user = await User.findOne({
+      $or: [{ uid: driverId }, { autoClickerId: driverId }, { phone: driverId }]
+    });
+
+    if (!user) return res.status(404).json({ error: 'Driver not found' });
+
+    const oldDevice = user.clickerDeviceId;
+    user.clickerDeviceId = null;
+    await user.save();
+
+    console.log(`[AdminResetDevice] Device ID reset for phone=${user.phone}, old device=${oldDevice}`);
+    res.status(200).json({
+      success: true,
+      message: `Device ID reset successfully for ${user.fullName || user.phone}. They can now login from a new device.`
+    });
+  } catch (error) {
+    console.error('❌ Reset Device ID Error:', error);
+    res.status(500).json({ error: error.message });
   }
 });
 
