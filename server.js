@@ -3584,20 +3584,118 @@ app.post('/api/update-clicker-trip', async (req, res) => {
   }
 });
 
-// 3. Admin API: Get all Auto Clicker Users (Includes App Version & Daily Limits)
+// 3. Admin API: Get Auto Clicker Users (Paginated: 20/page, Filtered, Searchable)
 app.get('/api/admin/clicker-users', async (req, res) => {
   try {
-    const users = await User.find({
+    const page   = Math.max(1, parseInt(req.query.page)  || 1);
+    const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+    const status = (req.query.status || 'ALL').toUpperCase();
+    const search = (req.query.search || '').trim();
+    const skip   = (page - 1) * limit;
+
+    const config = await getClickerConfig();
+    const targetVersion = config.latestVersion || '1.0.0';
+
+    const baseFilter = {
       $or: [
         { autoClickerId: { $ne: '', $exists: true } },
         { phone: { $ne: '', $exists: true } }
       ]
-    });
-    
+    };
+
+    // Extract all online clicker IDs from active socket rooms
+    const onlineDriverIds = new Set();
+    if (io && io.sockets && io.sockets.adapter && io.sockets.adapter.rooms) {
+      for (const [room, sids] of io.sockets.adapter.rooms.entries()) {
+        if (room.startsWith('clicker_') && sids.size > 0) {
+          onlineDriverIds.add(room.replace('clicker_', ''));
+        }
+      }
+    }
+    const onlineIdsList = Array.from(onlineDriverIds);
+
+    // Compute status counts in parallel
+    const [allCount, updatedCount, outdatedCount, paidCount, blockedCount, onlineCount] = await Promise.all([
+      User.countDocuments(baseFilter),
+      User.countDocuments({ ...baseFilter, clickerAppVersion: targetVersion }),
+      User.countDocuments({ ...baseFilter, clickerAppVersion: { $ne: targetVersion } }),
+      User.countDocuments({ ...baseFilter, hasPaidForClicker: true }),
+      User.countDocuments({ ...baseFilter, isAutoClickerBlocked: true }),
+      onlineIdsList.length > 0
+        ? User.countDocuments({
+            ...baseFilter,
+            $or: [
+              { autoClickerId: { $in: onlineIdsList } },
+              { phone: { $in: onlineIdsList } },
+              { uid: { $in: onlineIdsList } }
+            ]
+          })
+        : Promise.resolve(0)
+    ]);
+    const offlineCount = Math.max(0, allCount - onlineCount);
+
+    // Build filter query
+    const andConditions = [baseFilter];
+
+    if (search) {
+      andConditions.push({
+        $or: [
+          { fullName: { $regex: search, $options: 'i' } },
+          { phone: { $regex: search, $options: 'i' } },
+          { autoClickerId: { $regex: search, $options: 'i' } }
+        ]
+      });
+    }
+
+    if (status === 'UPDATED') {
+      andConditions.push({ clickerAppVersion: targetVersion });
+    } else if (status === 'OUTDATED') {
+      andConditions.push({ clickerAppVersion: { $ne: targetVersion } });
+    } else if (status === 'PAID') {
+      andConditions.push({ hasPaidForClicker: true });
+    } else if (status === 'BLOCKED') {
+      andConditions.push({ isAutoClickerBlocked: true });
+    } else if (status === 'ONLINE') {
+      if (onlineIdsList.length > 0) {
+        andConditions.push({
+          $or: [
+            { autoClickerId: { $in: onlineIdsList } },
+            { phone: { $in: onlineIdsList } },
+            { uid: { $in: onlineIdsList } }
+          ]
+        });
+      } else {
+        andConditions.push({ _id: null }); // No online drivers
+      }
+    } else if (status === 'OFFLINE') {
+      if (onlineIdsList.length > 0) {
+        andConditions.push({
+          autoClickerId: { $nin: onlineIdsList },
+          phone: { $nin: onlineIdsList },
+          uid: { $nin: onlineIdsList }
+        });
+      }
+    }
+
+    const queryFilter = andConditions.length === 1 ? andConditions[0] : { $and: andConditions };
+
+    const [totalCount, users] = await Promise.all([
+      User.countDocuments(queryFilter),
+      User.find(queryFilter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean()
+    ]);
+
     const formatted = users.map(user => {
       const clickerId = user.phone || user.autoClickerId || user.uid;
-      const roomName = 'clicker_' + (user.autoClickerId || user.phone);
-      const isOnline = io.sockets.adapter.rooms.has(roomName) && io.sockets.adapter.rooms.get(roomName).size > 0;
+      const room1 = 'clicker_' + (user.autoClickerId || '');
+      const room2 = 'clicker_' + (user.phone || '');
+      const isOnline = (
+        (io.sockets.adapter.rooms.has(room1) && io.sockets.adapter.rooms.get(room1).size > 0) ||
+        (io.sockets.adapter.rooms.has(room2) && io.sockets.adapter.rooms.get(room2).size > 0)
+      );
       return {
         id: user.uid || user.phone || user.autoClickerId,
         name: user.fullName || 'Unknown',
@@ -3618,7 +3716,22 @@ app.get('/api/admin/clicker-users', async (req, res) => {
       };
     });
 
-    res.status(200).json(formatted);
+    res.status(200).json({
+      users: formatted,
+      totalCount,
+      totalPages: Math.ceil(totalCount / limit) || 1,
+      currentPage: page,
+      limit,
+      statusCounts: {
+        all: allCount,
+        updated: updatedCount,
+        outdated: outdatedCount,
+        online: onlineCount,
+        offline: offlineCount,
+        paid: paidCount,
+        blocked: blockedCount
+      }
+    });
   } catch (error) {
     console.error('❌ Get Clicker Users Error:', error);
     res.status(500).json({ error: error.message });
