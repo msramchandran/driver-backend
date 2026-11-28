@@ -1,3 +1,4 @@
+require('dotenv').config();
 const crypto = require('crypto');
 if (typeof globalThis.crypto === 'undefined') {
   globalThis.crypto = crypto;
@@ -10,9 +11,35 @@ const mongoose = require('mongoose');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const Razorpay = require('razorpay');
 const admin = require('firebase-admin');
 const { getMessaging } = require('firebase-admin/messaging');
 const { initializeApp, cert } = require('firebase-admin/app');
+
+// Initialize Razorpay instance from environment variables (.env)
+const razorpayInstance = (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET)
+  ? new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET,
+    })
+  : null;
+
+const CLICKER_PLANS = {
+  daily: {
+    id: 'daily',
+    name: 'Daily Plan',
+    amountRupees: 9,
+    amountPaise: 900,
+    durationMs: 24 * 60 * 60 * 1000, // Exact 24 hours
+  },
+  weekly: {
+    id: 'weekly',
+    name: 'Weekly Plan',
+    amountRupees: 49,
+    amountPaise: 4900,
+    durationMs: 7 * 24 * 60 * 60 * 1000, // Exact 7 days (168 hours)
+  },
+};
 
 // Initialize Firebase Admin
 try {
@@ -133,12 +160,15 @@ const userSchema = new mongoose.Schema({
       completedAt: { type: Date, default: Date.now },
     }
   ],
-  // ⚡ Auto Clicker Tracking
+  // ⚡ Auto Clicker Tracking & Subscription
   autoClickerId: { type: String, default: '' },
   autoClickerTrips: { type: Number, default: 0 },
   isAutoClickerBlocked: { type: Boolean, default: false },
   hasPaidForClicker: { type: Boolean, default: false },
-  clickerPaymentScreenshot: { type: String, default: '' },
+  isFreeByAdmin: { type: Boolean, default: false },
+  subscriptionPlan: { type: String, enum: ['none', 'daily', 'weekly'], default: 'none' },
+  subscriptionStartDate: { type: Date, default: null },
+  expiryDate: { type: Date, default: null },
   clickerDeviceId: { type: String, default: null },
   clickerAppVersion: { type: String, default: '1.0.0' },
   clickerDailyTripCount: { type: Number, default: 0 },
@@ -167,6 +197,40 @@ userSchema.index(
 );
 
 const User = mongoose.model('User', userSchema);
+
+// ─── Auto Clicker Razorpay Payment Audit Schema & Model ───────────────────────
+const clickerPaymentSchema = new mongoose.Schema({
+  driverId: { type: String, required: true, index: true },
+  phone: { type: String, default: '' },
+  planId: { type: String, enum: ['daily', 'weekly'], required: true },
+  amountRupees: { type: Number, required: true },
+  razorpayOrderId: { type: String, required: true, unique: true },
+  razorpayPaymentId: { type: String, default: '' },
+  razorpaySignature: { type: String, default: '' },
+  status: { type: String, enum: ['created', 'paid', 'failed'], default: 'created' },
+  createdAt: { type: Date, default: Date.now },
+  paidAt: { type: Date, default: null },
+});
+
+const ClickerPayment = mongoose.model('ClickerPayment', clickerPaymentSchema);
+
+function buildSubscriptionPayload(user) {
+  const nowMs = Date.now();
+  const isFreeByAdmin = Boolean(user.isFreeByAdmin);
+  const expiryMs = user.expiryDate ? new Date(user.expiryDate).getTime() : 0;
+  const isPaidActive = expiryMs > nowMs;
+  const hasActiveAccess = isFreeByAdmin || isPaidActive;
+  return {
+    isFreeByAdmin,
+    subscriptionPlan: user.subscriptionPlan || 'none',
+    subscriptionStartDate: user.subscriptionStartDate ? new Date(user.subscriptionStartDate).toISOString() : null,
+    expiryDate: user.expiryDate ? new Date(user.expiryDate).toISOString() : null,
+    expiryTimestamp: expiryMs,
+    isPaidActive,
+    hasActiveAccess,
+    serverTime: nowMs,
+  };
+}
 
 // ─── Clicker ID Atomic Counter Schema & Model ────────────────────────────────
 const clickerCounterSchema = new mongoose.Schema({
@@ -3358,6 +3422,8 @@ app.post('/api/clicker-login', async (req, res) => {
 
     console.log(`[DeviceBinding] LOGIN OK: phone=${inputId}, device=${device_id}`);
 
+    const sub = buildSubscriptionPayload(user);
+
     res.status(200).json({ 
       status: 'success', 
       message: 'Login successful',
@@ -3368,7 +3434,8 @@ app.post('/api/clicker-login', async (req, res) => {
         profilePic: user.profileImageUrl || '',
         vehicleNumber: user.vehicleNumber || 'N/A',
         acceptedTrips: user.autoClickerTrips || 0,
-        hasPaidForClicker: user.hasPaidForClicker || false,
+        hasPaidForClicker: sub.hasActiveAccess,
+        ...sub,
         appVersion: user.clickerAppVersion || '1.0.0',
         isDailyLimitActive: false,
         dailyLimitEndTime: 0,
@@ -3491,6 +3558,8 @@ app.post('/api/clicker-profile', async (req, res) => {
 
     await user.save();
 
+    const sub = buildSubscriptionPayload(user);
+
     res.status(200).json({
       status: 'success',
       profile: {
@@ -3500,7 +3569,8 @@ app.post('/api/clicker-profile', async (req, res) => {
         profilePic: user.profileImageUrl || '',
         vehicleNumber: user.vehicleNumber || 'N/A',
         acceptedTrips: user.autoClickerTrips || 0,
-        hasPaidForClicker: user.hasPaidForClicker || false,
+        hasPaidForClicker: sub.hasActiveAccess,
+        ...sub,
         isBlocked: user.isAutoClickerBlocked || false,
         appVersion: user.clickerAppVersion || app_version || '1.0.3',
         // 12-Hour Block Info (removed)
@@ -3621,12 +3691,20 @@ app.get('/api/admin/clicker-users', async (req, res) => {
     }
     const onlineIdsList = Array.from(onlineDriverIds);
 
+    const nowDate = new Date();
+
     // Compute status counts in parallel
-    const [allCount, updatedCount, outdatedCount, paidCount, blockedCount, onlineCount] = await Promise.all([
+    const [allCount, updatedCount, outdatedCount, paidCount, freeAdminCount, expiredCount, blockedCount, onlineCount] = await Promise.all([
       User.countDocuments(baseFilter),
       User.countDocuments({ ...baseFilter, clickerAppVersion: targetVersion }),
       User.countDocuments({ ...baseFilter, clickerAppVersion: { $ne: targetVersion } }),
-      User.countDocuments({ ...baseFilter, hasPaidForClicker: true }),
+      User.countDocuments({ ...baseFilter, isFreeByAdmin: { $ne: true }, expiryDate: { $gt: nowDate } }),
+      User.countDocuments({ ...baseFilter, isFreeByAdmin: true }),
+      User.countDocuments({
+        ...baseFilter,
+        isFreeByAdmin: { $ne: true },
+        $or: [{ expiryDate: null }, { expiryDate: { $lte: nowDate } }]
+      }),
       User.countDocuments({ ...baseFilter, isAutoClickerBlocked: true }),
       onlineIdsList.length > 0
         ? User.countDocuments({
@@ -3659,7 +3737,14 @@ app.get('/api/admin/clicker-users', async (req, res) => {
     } else if (status === 'OUTDATED') {
       andConditions.push({ clickerAppVersion: { $ne: targetVersion } });
     } else if (status === 'PAID') {
-      andConditions.push({ hasPaidForClicker: true });
+      andConditions.push({ isFreeByAdmin: { $ne: true }, expiryDate: { $gt: nowDate } });
+    } else if (status === 'FREE_ADMIN') {
+      andConditions.push({ isFreeByAdmin: true });
+    } else if (status === 'EXPIRED') {
+      andConditions.push({
+        isFreeByAdmin: { $ne: true },
+        $or: [{ expiryDate: null }, { expiryDate: { $lte: nowDate } }]
+      });
     } else if (status === 'BLOCKED') {
       andConditions.push({ isAutoClickerBlocked: true });
     } else if (status === 'ONLINE') {
@@ -3703,14 +3788,15 @@ app.get('/api/admin/clicker-users', async (req, res) => {
         (io.sockets.adapter.rooms.has(room1) && io.sockets.adapter.rooms.get(room1).size > 0) ||
         (io.sockets.adapter.rooms.has(room2) && io.sockets.adapter.rooms.get(room2).size > 0)
       );
+      const sub = buildSubscriptionPayload(user);
       return {
         id: user.uid || user.phone || user.autoClickerId,
         name: user.fullName || 'Unknown',
         phone: user.phone || 'N/A',
         clickerId: clickerId,
         acceptedTrips: user.autoClickerTrips || 0,
-        hasPaidForClicker: user.hasPaidForClicker || false,
-        clickerPaymentScreenshot: user.clickerPaymentScreenshot || '',
+        hasPaidForClicker: sub.hasActiveAccess,
+        ...sub,
         isBlocked: user.isAutoClickerBlocked || false,
         isOnline: isOnline,
         appVersion: user.clickerAppVersion || '1.0.0',
@@ -3736,6 +3822,8 @@ app.get('/api/admin/clicker-users', async (req, res) => {
         online: onlineCount,
         offline: offlineCount,
         paid: paidCount,
+        freeAdmin: freeAdminCount,
+        expired: expiredCount,
         blocked: blockedCount
       }
     });
@@ -3765,26 +3853,193 @@ app.post('/api/admin/clicker-users/:driverId/toggle-block', async (req, res) => 
   }
 });
 
-// 5. Admin API: Trigger Free Trial End Button
-app.post('/api/admin/clicker-users/:driverId/trigger-free-trial-end', async (req, res) => {
+// 5. Admin API: Toggle Admin Free Access (isFreeByAdmin: true/false)
+app.post('/api/admin/clicker-users/:driverId/toggle-free-access', async (req, res) => {
   try {
     const { driverId } = req.params;
     const user = await User.findOne({ $or: [{ uid: driverId }, { autoClickerId: driverId }, { phone: driverId }] });
     if (!user) return res.status(404).json({ error: 'Driver not found' });
 
-    user.hasPaidForClicker = false;
+    if (typeof req.body?.isFreeByAdmin === 'boolean') {
+      user.isFreeByAdmin = req.body.isFreeByAdmin;
+    } else {
+      user.isFreeByAdmin = !user.isFreeByAdmin;
+    }
+    const sub = buildSubscriptionPayload(user);
+    user.hasPaidForClicker = sub.hasActiveAccess;
     await user.save();
 
-    // Emit event directly to driver app room
-    io.to('clicker_' + (user.autoClickerId || user.phone)).emit('clickerFreeTrialEnd', {
-      message: 'Your free trial has ended. Please pay to continue using AutoClicker.'
+    const targetRoomId = user.autoClickerId || user.phone || user.uid;
+    io.to('clicker_' + targetRoomId).emit('subscriptionUpdated', sub);
+    if (user.phone && user.phone !== targetRoomId) {
+      io.to('clicker_' + user.phone).emit('subscriptionUpdated', sub);
+    }
+
+    console.log(`[AdminFreeAccess] ${targetRoomId} (${user.fullName}) -> isFreeByAdmin=${user.isFreeByAdmin}`);
+    res.status(200).json({
+      success: true,
+      isFreeByAdmin: user.isFreeByAdmin,
+      subscription: sub
+    });
+  } catch (error) {
+    console.error('❌ Toggle Admin Free Access Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 5.1 Razorpay: Create Subscription Order (₹9 Daily / ₹49 Weekly)
+app.post('/api/clicker-subscription/create-order', async (req, res) => {
+  try {
+    if (!razorpayInstance) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay is not configured on server (.env missing)' });
+    }
+
+    const { driver_id, plan_id } = req.body;
+    const plan = CLICKER_PLANS[plan_id];
+    if (!driver_id || !plan) {
+      return res.status(400).json({ status: 'error', message: 'Valid driver_id and plan_id (daily/weekly) are required' });
+    }
+
+    const user = await User.findOne({
+      $or: [{ autoClickerId: driver_id }, { phone: driver_id }, { uid: driver_id }]
+    });
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: 'Driver not found' });
+    }
+
+    const receipt = `clk_${(user.phone || driver_id).slice(-6)}_${Date.now()}`;
+    const order = await razorpayInstance.orders.create({
+      amount: plan.amountPaise,
+      currency: 'INR',
+      receipt,
+      notes: {
+        driver_id: user.phone || user.autoClickerId || driver_id,
+        plan_id: plan.id,
+        plan_name: plan.name,
+      },
     });
 
-    console.log(`[FreeTrialEnd] Triggered for ${user.autoClickerId || user.phone} (${user.fullName})`);
-    res.status(200).json({ success: true, message: `Free trial end triggered for ${user.autoClickerId || user.phone}` });
+    await ClickerPayment.create({
+      driverId: user.phone || user.autoClickerId || driver_id,
+      phone: user.phone || '',
+      planId: plan.id,
+      amountRupees: plan.amountRupees,
+      razorpayOrderId: order.id,
+      status: 'created',
+    });
+
+    console.log(`[Razorpay] Order created: ${order.id} for driver=${driver_id}, plan=${plan.id} (₹${plan.amountRupees})`);
+    res.status(200).json({
+      status: 'success',
+      key_id: process.env.RAZORPAY_KEY_ID,
+      order_id: order.id,
+      amount: order.amount,
+      currency: order.currency,
+      plan: {
+        id: plan.id,
+        name: plan.name,
+        amountRupees: plan.amountRupees,
+      },
+    });
   } catch (error) {
-    console.error('❌ Trigger Free Trial End Error:', error);
-    res.status(500).json({ error: error.message });
+    console.error('❌ Razorpay Create Order Error:', error);
+    res.status(500).json({ status: 'error', message: error.message || 'Failed to create Razorpay order' });
+  }
+});
+
+// 5.2 Razorpay: Verify Payment Signature & Update expiryDate (Early Renewal Extends Remaining Time)
+app.post('/api/clicker-subscription/verify-payment', async (req, res) => {
+  try {
+    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    if (!keySecret) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay secret not configured on server' });
+    }
+
+    const { driver_id, razorpay_order_id, razorpay_payment_id, razorpay_signature, plan_id } = req.body;
+    if (!driver_id || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ status: 'error', message: 'Missing Razorpay payment verification fields' });
+    }
+
+    const expectedSignature = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+
+    if (expectedSignature !== razorpay_signature) {
+      await ClickerPayment.findOneAndUpdate(
+        { razorpayOrderId: razorpay_order_id },
+        { $set: { status: 'failed', razorpayPaymentId: razorpay_payment_id, razorpaySignature: razorpay_signature } }
+      );
+      return res.status(400).json({ status: 'error', message: 'Invalid payment signature verification failed' });
+    }
+
+    const user = await User.findOne({
+      $or: [{ autoClickerId: driver_id }, { phone: driver_id }, { uid: driver_id }]
+    });
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: 'Driver not found' });
+    }
+
+    const paymentRecord = await ClickerPayment.findOne({ razorpayOrderId: razorpay_order_id });
+    const resolvedPlanId = paymentRecord?.planId || plan_id;
+    const plan = CLICKER_PLANS[resolvedPlanId];
+    if (!plan) {
+      return res.status(400).json({ status: 'error', message: 'Invalid subscription plan' });
+    }
+
+    // Idempotency: if this order was already verified & credited, return current subscription without double-extending
+    if (paymentRecord && paymentRecord.status === 'paid') {
+      const sub = buildSubscriptionPayload(user);
+      return res.status(200).json({ status: 'success', message: 'Payment already verified', subscription: sub });
+    }
+
+    const nowMs = Date.now();
+    const currentExpiryMs = user.expiryDate ? new Date(user.expiryDate).getTime() : 0;
+    const baseMs = currentExpiryMs > nowMs ? currentExpiryMs : nowMs;
+    const newExpiryDate = new Date(baseMs + plan.durationMs);
+
+    user.subscriptionPlan = plan.id;
+    user.subscriptionStartDate = new Date(nowMs);
+    user.expiryDate = newExpiryDate;
+    user.hasPaidForClicker = true;
+    await user.save();
+
+    if (paymentRecord) {
+      paymentRecord.razorpayPaymentId = razorpay_payment_id;
+      paymentRecord.razorpaySignature = razorpay_signature;
+      paymentRecord.status = 'paid';
+      paymentRecord.paidAt = new Date(nowMs);
+      await paymentRecord.save();
+    } else {
+      await ClickerPayment.create({
+        driverId: user.phone || user.autoClickerId || driver_id,
+        phone: user.phone || '',
+        planId: plan.id,
+        amountRupees: plan.amountRupees,
+        razorpayOrderId: razorpay_order_id,
+        razorpayPaymentId: razorpay_payment_id,
+        razorpaySignature: razorpay_signature,
+        status: 'paid',
+        paidAt: new Date(nowMs),
+      });
+    }
+
+    const sub = buildSubscriptionPayload(user);
+    const targetRoomId = user.autoClickerId || user.phone || user.uid;
+    io.to('clicker_' + targetRoomId).emit('subscriptionUpdated', sub);
+    if (user.phone && user.phone !== targetRoomId) {
+      io.to('clicker_' + user.phone).emit('subscriptionUpdated', sub);
+    }
+
+    console.log(`[Razorpay] Verified payment ${razorpay_payment_id} for ${targetRoomId}, plan=${plan.id}, newExpiry=${newExpiryDate.toISOString()}`);
+    res.status(200).json({
+      status: 'success',
+      message: 'Subscription activated successfully',
+      subscription: sub,
+    });
+  } catch (error) {
+    console.error('❌ Razorpay Verify Payment Error:', error);
+    res.status(500).json({ status: 'error', message: error.message || 'Payment verification error' });
   }
 });
 
@@ -3881,27 +4136,6 @@ app.post('/api/admin/clicker-users/:driverId/update-trips', async (req, res) => 
   }
 });
 
-app.post('/api/admin/clicker-users/:driverId/toggle-payment', async (req, res) => {
-  try {
-    const user = await User.findOne({ $or: [{ uid: req.params.driverId }, { autoClickerId: req.params.driverId }, { phone: req.params.driverId }] });
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    user.hasPaidForClicker = !user.hasPaidForClicker;
-    
-    // Reset trip count to 0 when marked as paid
-    if (user.hasPaidForClicker) {
-      user.autoClickerTrips = 0;
-    }
-    
-    await user.save();
-    io.to('clicker_' + (user.autoClickerId || user.phone)).emit('clickerPaymentStatus', {
-      status: user.hasPaidForClicker ? 'paid' : 'unpaid'
-    });
-    res.json({ success: true, hasPaidForClicker: user.hasPaidForClicker });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 🔓 Admin API: Reset Device ID — Driver போன் மாற்றினால் Admin reset செய்யலாம்
 // POST /api/admin/clicker-users/:driverId/reset-device-id
@@ -3927,19 +4161,6 @@ app.post('/api/admin/clicker-users/:driverId/reset-device-id', async (req, res) 
   } catch (error) {
     console.error('❌ Reset Device ID Error:', error);
     res.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/clicker-payment/upload', upload.single('screenshot'), async (req, res) => {
-  try {
-    const { driver_id } = req.body;
-    const user = await User.findOne({ $or: [{ autoClickerId: driver_id }, { phone: driver_id }, { uid: driver_id }] });
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    user.clickerPaymentScreenshot = req.file.path;
-    await user.save();
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
   }
 });
 
