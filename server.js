@@ -210,7 +210,9 @@ const clickerPaymentSchema = new mongoose.Schema({
   phone: { type: String, default: '' },
   planId: { type: String, enum: ['daily', 'weekly'], required: true },
   amountRupees: { type: Number, required: true },
+  paymentMethod: { type: String, enum: ['checkout', 'qr'], default: 'checkout' },
   razorpayOrderId: { type: String, required: true, unique: true },
+  razorpayQrId: { type: String, default: '', index: true },
   razorpayPaymentId: { type: String, default: '' },
   razorpaySignature: { type: String, default: '' },
   status: { type: String, enum: ['created', 'paid', 'failed'], default: 'created' },
@@ -3577,7 +3579,9 @@ app.post('/api/clicker-profile', async (req, res) => {
         }).sort({ createdAt: -1 });
 
         if (recentPending) {
-          const reconciled = await reconcilePendingRazorpayOrder(user, recentPending.razorpayOrderId, recentPending.planId);
+          const reconciled = (recentPending.paymentMethod === 'qr' || recentPending.razorpayQrId)
+            ? await reconcilePendingQrCode(user, recentPending.razorpayQrId || recentPending.razorpayOrderId, recentPending.planId)
+            : await reconcilePendingRazorpayOrder(user, recentPending.razorpayOrderId, recentPending.planId);
           if (reconciled) {
             sub = reconciled;
           }
@@ -3974,8 +3978,8 @@ app.post('/api/clicker-subscription/create-order', async (req, res) => {
   }
 });
 
-// Shared atomic idempotent activation helper for verify-payment, check-order-status, and webhook
-async function activateSubscriptionFromOrder(user, planId, orderId, paymentId, signature = '') {
+// Shared atomic idempotent activation helper for checkout verify, order check, QR check, and webhook
+async function activateClickerSubscription(user, planId, referenceId, paymentId, signature = '', paymentMethod = 'checkout') {
   const plan = CLICKER_PLANS[planId];
   if (!plan) {
     throw new Error('Invalid subscription plan');
@@ -3983,25 +3987,32 @@ async function activateSubscriptionFromOrder(user, planId, orderId, paymentId, s
 
   const nowMs = Date.now();
   // Atomic claim so concurrent verify/poll/webhook calls never double-extend expiryDate
-  const existingPaid = await ClickerPayment.findOne({ razorpayOrderId: orderId, status: 'paid' });
+  const existingPaid = await ClickerPayment.findOne({
+    $or: [{ razorpayOrderId: referenceId }, ...(paymentMethod === 'qr' ? [{ razorpayQrId: referenceId }] : [])],
+    status: 'paid',
+  });
   if (existingPaid) {
     return buildSubscriptionPayload(user);
   }
 
+  const updateFields = {
+    driverId: user.phone || user.autoClickerId || user.uid,
+    phone: user.phone || '',
+    planId: plan.id,
+    amountRupees: plan.amountRupees,
+    paymentMethod,
+    razorpayPaymentId: paymentId || '',
+    razorpaySignature: signature || '',
+    status: 'paid',
+    paidAt: new Date(nowMs),
+  };
+  if (paymentMethod === 'qr') {
+    updateFields.razorpayQrId = referenceId;
+  }
+
   const claimed = await ClickerPayment.findOneAndUpdate(
-    { razorpayOrderId: orderId, status: { $ne: 'paid' } },
-    {
-      $set: {
-        driverId: user.phone || user.autoClickerId || user.uid,
-        phone: user.phone || '',
-        planId: plan.id,
-        amountRupees: plan.amountRupees,
-        razorpayPaymentId: paymentId || '',
-        razorpaySignature: signature || '',
-        status: 'paid',
-        paidAt: new Date(nowMs),
-      }
-    },
+    { razorpayOrderId: referenceId, status: { $ne: 'paid' } },
+    { $set: updateFields },
     { new: true, upsert: true }
   );
 
@@ -4026,7 +4037,7 @@ async function activateSubscriptionFromOrder(user, planId, orderId, paymentId, s
     io.to('clicker_' + user.phone).emit('subscriptionUpdated', sub);
   }
 
-  console.log(`[Razorpay] Activated plan=${plan.id} for ${targetRoomId} (order=${orderId}, payment=${paymentId}), newExpiry=${newExpiryDate.toISOString()}`);
+  console.log(`[Razorpay:${paymentMethod}] Activated plan=${plan.id} for ${targetRoomId} (ref=${referenceId}, payment=${paymentId}), newExpiry=${newExpiryDate.toISOString()}`);
   return sub;
 }
 
@@ -4078,7 +4089,44 @@ async function reconcilePendingRazorpayOrder(user, orderId, fallbackPlanId = nul
     return null;
   }
 
-  return await activateSubscriptionFromOrder(user, resolvedPlanId, orderId, paidPayment.id, '');
+  return await activateClickerSubscription(user, resolvedPlanId, orderId, paidPayment.id, '', 'checkout');
+}
+
+// Query Razorpay API directly for a Dynamic QR Code's payment status
+async function reconcilePendingQrCode(user, qrId, fallbackPlanId = null) {
+  if (!razorpayInstance || !qrId) return { paid: false, status: 'unknown', subscription: null };
+
+  const existingRecord = await ClickerPayment.findOne({
+    $or: [{ razorpayQrId: qrId }, { razorpayOrderId: qrId }]
+  });
+  if (existingRecord && existingRecord.status === 'paid') {
+    return { paid: true, status: 'closed', subscription: buildSubscriptionPayload(user) };
+  }
+
+  const qr = await razorpayInstance.qrCode.fetch(qrId);
+  const resolvedPlanId = existingRecord?.planId || qr?.notes?.planId || qr?.notes?.plan_id || fallbackPlanId;
+  const plan = CLICKER_PLANS[resolvedPlanId];
+  if (!plan) {
+    return { paid: false, status: qr?.status || 'unknown', subscription: null };
+  }
+
+  const amountReceived = Number(qr?.payments_amount_received || 0);
+  if (amountReceived >= plan.amountPaise) {
+    let paymentId = `qr_paid_${qrId}`;
+    try {
+      const qrPayments = await razorpayInstance.qrCode.fetchAllPayments(qrId, { count: 1 });
+      if (Array.isArray(qrPayments?.items) && qrPayments.items.length > 0) {
+        paymentId = qrPayments.items[0].id || paymentId;
+      }
+    } catch (fetchPayErr) {
+      console.warn(`[Razorpay:QR] fetchAllPayments non-fatal notice for ${qrId}:`, fetchPayErr.message);
+    }
+
+    const sub = await activateClickerSubscription(user, plan.id, qrId, paymentId, '', 'qr');
+    return { paid: true, status: qr?.status || 'closed', subscription: sub };
+  }
+
+  return { paid: false, status: qr?.status || 'active', subscription: null };
 }
 
 // 5.2 Razorpay: Verify Payment Signature & Update expiryDate (Early Renewal Extends Remaining Time)
@@ -4120,12 +4168,13 @@ app.post('/api/clicker-subscription/verify-payment', async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'Invalid subscription plan' });
     }
 
-    const sub = await activateSubscriptionFromOrder(
+    const sub = await activateClickerSubscription(
       user,
       resolvedPlanId,
       razorpay_order_id,
       razorpay_payment_id,
-      razorpay_signature
+      razorpay_signature,
+      'checkout'
     );
 
     res.status(200).json({
@@ -4235,7 +4284,30 @@ app.post('/api/clicker-subscription/webhook', async (req, res) => {
             $or: [{ autoClickerId: driverId }, { phone: driverId }, { uid: driverId }]
           });
           if (user) {
-            await activateSubscriptionFromOrder(user, planId, orderId, paymentId, '');
+            await activateClickerSubscription(user, planId, orderId, paymentId, '', 'checkout');
+          }
+        }
+      }
+    } else if (event === 'qr_code.credited') {
+      const qrEntity = req.body?.payload?.qr_code?.entity;
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      const qrId = qrEntity?.id;
+      const paymentId = paymentEntity?.id || '';
+      const notes = qrEntity?.notes || {};
+
+      if (qrId) {
+        const record = await ClickerPayment.findOne({
+          $or: [{ razorpayQrId: qrId }, { razorpayOrderId: qrId }]
+        });
+        const driverId = notes.driverId || notes.driver_id || record?.driverId;
+        const planId = notes.planId || notes.plan_id || record?.planId;
+        const plan = CLICKER_PLANS[planId];
+        if (driverId && plan && Number(qrEntity?.payments_amount_received || 0) >= plan.amountPaise) {
+          const user = await User.findOne({
+            $or: [{ autoClickerId: driverId }, { phone: driverId }, { uid: driverId }]
+          });
+          if (user) {
+            await activateClickerSubscription(user, planId, qrId, paymentId, '', 'qr');
           }
         }
       }
@@ -4245,6 +4317,116 @@ app.post('/api/clicker-subscription/webhook', async (req, res) => {
   } catch (error) {
     console.error('❌ Razorpay Webhook Error:', error);
     res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 5.5 Razorpay Dynamic QR: Create Single-Use UPI QR (Pay via Another Phone)
+app.post('/api/clicker-subscription/create-qr', async (req, res) => {
+  try {
+    if (!razorpayInstance) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay is not configured on server (.env missing)' });
+    }
+
+    const { driver_id, plan_id } = req.body;
+    const plan = CLICKER_PLANS[plan_id];
+    if (!driver_id || !plan) {
+      return res.status(400).json({ status: 'error', message: 'Valid driver_id and plan_id (daily/weekly) are required' });
+    }
+
+    const user = await User.findOne({
+      $or: [{ autoClickerId: driver_id }, { phone: driver_id }, { uid: driver_id }]
+    });
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: 'Driver not found' });
+    }
+
+    const canonicalDriverId = user.phone || user.autoClickerId || driver_id;
+    const closeBy = Math.floor(Date.now() / 1000) + 900; // 15 minutes from now
+
+    const qr = await razorpayInstance.qrCode.create({
+      type: 'upi_qr',
+      name: `SUMMA ${plan.name}`,
+      usage: 'single_use',
+      fixed_amount: true,
+      payment_amount: plan.amountPaise,
+      description: `${plan.name} (Rs ${plan.amountRupees})`,
+      close_by: closeBy,
+      notes: {
+        driverId: canonicalDriverId,
+        planId: plan.id,
+      },
+    });
+
+    await ClickerPayment.create({
+      driverId: canonicalDriverId,
+      phone: user.phone || '',
+      planId: plan.id,
+      amountRupees: plan.amountRupees,
+      paymentMethod: 'qr',
+      razorpayOrderId: qr.id,
+      razorpayQrId: qr.id,
+      status: 'created',
+    });
+
+    console.log(`[Razorpay:QR] Created QR ${qr.id} for driver=${canonicalDriverId}, plan=${plan.id} (₹${plan.amountRupees})`);
+    res.status(200).json({
+      status: 'success',
+      qr_id: qr.id,
+      image_url: qr.image_url,
+      amount: plan.amountRupees,
+      amount_paise: plan.amountPaise,
+      close_by: qr.close_by || closeBy,
+      plan: {
+        id: plan.id,
+        name: plan.name,
+        amountRupees: plan.amountRupees,
+      },
+    });
+  } catch (error) {
+    console.error('❌ Razorpay Create QR Error:', error);
+    const errMsg = error?.error?.description || error.message || 'Failed to create Razorpay QR code';
+    res.status(500).json({ status: 'error', message: errMsg });
+  }
+});
+
+// 5.6 Razorpay Dynamic QR: Poll / Check QR Payment Status
+app.post('/api/clicker-subscription/check-qr-status', async (req, res) => {
+  try {
+    if (!razorpayInstance) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay is not configured on server' });
+    }
+
+    const { driver_id, qr_id, plan_id } = req.body;
+    if (!driver_id || !qr_id) {
+      return res.status(400).json({ status: 'error', message: 'driver_id and qr_id are required' });
+    }
+
+    const user = await User.findOne({
+      $or: [{ autoClickerId: driver_id }, { phone: driver_id }, { uid: driver_id }]
+    });
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: 'Driver not found' });
+    }
+
+    const result = await reconcilePendingQrCode(user, qr_id, plan_id);
+    if (result.paid && result.subscription) {
+      return res.status(200).json({
+        paid: true,
+        expiryTimestamp: result.subscription.expiryTimestamp,
+        subscriptionPlan: result.subscription.subscriptionPlan,
+        serverTime: result.subscription.serverTime,
+        subscription: result.subscription,
+      });
+    }
+
+    return res.status(200).json({
+      paid: false,
+      status: result.status,
+    });
+  } catch (error) {
+    console.error('❌ Razorpay Check QR Status Error:', error);
+    const errMsg = error?.error?.description || error.message || 'Failed to check QR payment status';
+    res.status(500).json({ status: 'error', message: errMsg });
   }
 });
 
