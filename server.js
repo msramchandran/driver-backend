@@ -66,7 +66,13 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json());
+app.use(express.json({
+  verify: (req, res, buf) => {
+    if (req.originalUrl && req.originalUrl.includes('/webhook')) {
+      req.rawBody = buf.toString('utf8');
+    }
+  }
+}));
 
 const uploadDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) {
@@ -3558,7 +3564,28 @@ app.post('/api/clicker-profile', async (req, res) => {
 
     await user.save();
 
-    const sub = buildSubscriptionPayload(user);
+    // Auto-reconcile any recent pending Razorpay order if user doesn't have active access yet
+    let sub = buildSubscriptionPayload(user);
+    if (!sub.hasActiveAccess && razorpayInstance) {
+      try {
+        const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000);
+        const userIdentifiers = [user.phone, user.autoClickerId, user.uid, driver_id].filter(Boolean);
+        const recentPending = await ClickerPayment.findOne({
+          driverId: { $in: userIdentifiers },
+          status: 'created',
+          createdAt: { $gte: thirtyMinsAgo },
+        }).sort({ createdAt: -1 });
+
+        if (recentPending) {
+          const reconciled = await reconcilePendingRazorpayOrder(user, recentPending.razorpayOrderId, recentPending.planId);
+          if (reconciled) {
+            sub = reconciled;
+          }
+        }
+      } catch (reconcileErr) {
+        console.warn('[AutoReconcile] Non-fatal check error:', reconcileErr.message);
+      }
+    }
 
     res.status(200).json({
       status: 'success',
@@ -3947,6 +3974,113 @@ app.post('/api/clicker-subscription/create-order', async (req, res) => {
   }
 });
 
+// Shared atomic idempotent activation helper for verify-payment, check-order-status, and webhook
+async function activateSubscriptionFromOrder(user, planId, orderId, paymentId, signature = '') {
+  const plan = CLICKER_PLANS[planId];
+  if (!plan) {
+    throw new Error('Invalid subscription plan');
+  }
+
+  const nowMs = Date.now();
+  // Atomic claim so concurrent verify/poll/webhook calls never double-extend expiryDate
+  const existingPaid = await ClickerPayment.findOne({ razorpayOrderId: orderId, status: 'paid' });
+  if (existingPaid) {
+    return buildSubscriptionPayload(user);
+  }
+
+  const claimed = await ClickerPayment.findOneAndUpdate(
+    { razorpayOrderId: orderId, status: { $ne: 'paid' } },
+    {
+      $set: {
+        driverId: user.phone || user.autoClickerId || user.uid,
+        phone: user.phone || '',
+        planId: plan.id,
+        amountRupees: plan.amountRupees,
+        razorpayPaymentId: paymentId || '',
+        razorpaySignature: signature || '',
+        status: 'paid',
+        paidAt: new Date(nowMs),
+      }
+    },
+    { new: true, upsert: true }
+  );
+
+  if (!claimed) {
+    return buildSubscriptionPayload(user);
+  }
+
+  const currentExpiryMs = user.expiryDate ? new Date(user.expiryDate).getTime() : 0;
+  const baseMs = currentExpiryMs > nowMs ? currentExpiryMs : nowMs;
+  const newExpiryDate = new Date(baseMs + plan.durationMs);
+
+  user.subscriptionPlan = plan.id;
+  user.subscriptionStartDate = new Date(nowMs);
+  user.expiryDate = newExpiryDate;
+  user.hasPaidForClicker = true;
+  await user.save();
+
+  const sub = buildSubscriptionPayload(user);
+  const targetRoomId = user.autoClickerId || user.phone || user.uid;
+  io.to('clicker_' + targetRoomId).emit('subscriptionUpdated', sub);
+  if (user.phone && user.phone !== targetRoomId) {
+    io.to('clicker_' + user.phone).emit('subscriptionUpdated', sub);
+  }
+
+  console.log(`[Razorpay] Activated plan=${plan.id} for ${targetRoomId} (order=${orderId}, payment=${paymentId}), newExpiry=${newExpiryDate.toISOString()}`);
+  return sub;
+}
+
+// Query Razorpay API directly for an order's payment status (handles lost UPI intent callbacks)
+async function reconcilePendingRazorpayOrder(user, orderId, fallbackPlanId = null) {
+  if (!razorpayInstance || !orderId) return null;
+
+  const existingRecord = await ClickerPayment.findOne({ razorpayOrderId: orderId });
+  if (existingRecord && existingRecord.status === 'paid') {
+    return buildSubscriptionPayload(user);
+  }
+
+  const [orderInfo, paymentsRes] = await Promise.all([
+    razorpayInstance.orders.fetch(orderId),
+    razorpayInstance.orders.fetchPayments(orderId),
+  ]);
+
+  const items = Array.isArray(paymentsRes?.items) ? paymentsRes.items : [];
+  let paidPayment = items.find(p => p.status === 'captured');
+
+  if (!paidPayment) {
+    const authPayment = items.find(p => p.status === 'authorized');
+    if (authPayment) {
+      try {
+        const captured = await razorpayInstance.payments.capture(
+          authPayment.id,
+          authPayment.amount,
+          authPayment.currency || 'INR'
+        );
+        if (captured && captured.status === 'captured') {
+          paidPayment = captured;
+        }
+      } catch (capErr) {
+        console.warn(`[Razorpay] Capture check for ${authPayment.id}:`, capErr.message);
+      }
+    }
+  }
+
+  if (!paidPayment && orderInfo?.status === 'paid') {
+    paidPayment = items[0] || { id: `order_paid_${orderId}` };
+  }
+
+  if (!paidPayment) {
+    return null;
+  }
+
+  const resolvedPlanId = existingRecord?.planId || orderInfo?.notes?.plan_id || fallbackPlanId;
+  if (!resolvedPlanId || !CLICKER_PLANS[resolvedPlanId]) {
+    return null;
+  }
+
+  return await activateSubscriptionFromOrder(user, resolvedPlanId, orderId, paidPayment.id, '');
+}
+
 // 5.2 Razorpay: Verify Payment Signature & Update expiryDate (Early Renewal Extends Remaining Time)
 app.post('/api/clicker-subscription/verify-payment', async (req, res) => {
   try {
@@ -3967,7 +4101,7 @@ app.post('/api/clicker-subscription/verify-payment', async (req, res) => {
 
     if (expectedSignature !== razorpay_signature) {
       await ClickerPayment.findOneAndUpdate(
-        { razorpayOrderId: razorpay_order_id },
+        { razorpayOrderId: razorpay_order_id, status: { $ne: 'paid' } },
         { $set: { status: 'failed', razorpayPaymentId: razorpay_payment_id, razorpaySignature: razorpay_signature } }
       );
       return res.status(400).json({ status: 'error', message: 'Invalid payment signature verification failed' });
@@ -3982,56 +4116,18 @@ app.post('/api/clicker-subscription/verify-payment', async (req, res) => {
 
     const paymentRecord = await ClickerPayment.findOne({ razorpayOrderId: razorpay_order_id });
     const resolvedPlanId = paymentRecord?.planId || plan_id;
-    const plan = CLICKER_PLANS[resolvedPlanId];
-    if (!plan) {
+    if (!CLICKER_PLANS[resolvedPlanId]) {
       return res.status(400).json({ status: 'error', message: 'Invalid subscription plan' });
     }
 
-    // Idempotency: if this order was already verified & credited, return current subscription without double-extending
-    if (paymentRecord && paymentRecord.status === 'paid') {
-      const sub = buildSubscriptionPayload(user);
-      return res.status(200).json({ status: 'success', message: 'Payment already verified', subscription: sub });
-    }
+    const sub = await activateSubscriptionFromOrder(
+      user,
+      resolvedPlanId,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature
+    );
 
-    const nowMs = Date.now();
-    const currentExpiryMs = user.expiryDate ? new Date(user.expiryDate).getTime() : 0;
-    const baseMs = currentExpiryMs > nowMs ? currentExpiryMs : nowMs;
-    const newExpiryDate = new Date(baseMs + plan.durationMs);
-
-    user.subscriptionPlan = plan.id;
-    user.subscriptionStartDate = new Date(nowMs);
-    user.expiryDate = newExpiryDate;
-    user.hasPaidForClicker = true;
-    await user.save();
-
-    if (paymentRecord) {
-      paymentRecord.razorpayPaymentId = razorpay_payment_id;
-      paymentRecord.razorpaySignature = razorpay_signature;
-      paymentRecord.status = 'paid';
-      paymentRecord.paidAt = new Date(nowMs);
-      await paymentRecord.save();
-    } else {
-      await ClickerPayment.create({
-        driverId: user.phone || user.autoClickerId || driver_id,
-        phone: user.phone || '',
-        planId: plan.id,
-        amountRupees: plan.amountRupees,
-        razorpayOrderId: razorpay_order_id,
-        razorpayPaymentId: razorpay_payment_id,
-        razorpaySignature: razorpay_signature,
-        status: 'paid',
-        paidAt: new Date(nowMs),
-      });
-    }
-
-    const sub = buildSubscriptionPayload(user);
-    const targetRoomId = user.autoClickerId || user.phone || user.uid;
-    io.to('clicker_' + targetRoomId).emit('subscriptionUpdated', sub);
-    if (user.phone && user.phone !== targetRoomId) {
-      io.to('clicker_' + user.phone).emit('subscriptionUpdated', sub);
-    }
-
-    console.log(`[Razorpay] Verified payment ${razorpay_payment_id} for ${targetRoomId}, plan=${plan.id}, newExpiry=${newExpiryDate.toISOString()}`);
     res.status(200).json({
       status: 'success',
       message: 'Subscription activated successfully',
@@ -4040,6 +4136,115 @@ app.post('/api/clicker-subscription/verify-payment', async (req, res) => {
   } catch (error) {
     console.error('❌ Razorpay Verify Payment Error:', error);
     res.status(500).json({ status: 'error', message: error.message || 'Payment verification error' });
+  }
+});
+
+// 5.3 Razorpay: Fallback Order Status Check (Recovers payments when UPI app return callback is lost/stuck)
+app.post('/api/clicker-subscription/check-order-status', async (req, res) => {
+  try {
+    if (!razorpayInstance) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay is not configured on server' });
+    }
+
+    const { driver_id, order_id } = req.body;
+    if (!driver_id) {
+      return res.status(400).json({ status: 'error', message: 'driver_id is required' });
+    }
+
+    const user = await User.findOne({
+      $or: [{ autoClickerId: driver_id }, { phone: driver_id }, { uid: driver_id }]
+    });
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: 'Driver not found' });
+    }
+
+    let targetOrderId = order_id;
+    let fallbackPlanId = null;
+
+    if (!targetOrderId) {
+      const userIdentifiers = [user.phone, user.autoClickerId, user.uid, driver_id].filter(Boolean);
+      const latestOrder = await ClickerPayment.findOne({
+        driverId: { $in: userIdentifiers },
+      }).sort({ createdAt: -1 });
+
+      if (latestOrder) {
+        targetOrderId = latestOrder.razorpayOrderId;
+        fallbackPlanId = latestOrder.planId;
+      }
+    }
+
+    if (!targetOrderId) {
+      return res.status(200).json({
+        status: 'pending',
+        paid: false,
+        subscription: buildSubscriptionPayload(user),
+      });
+    }
+
+    const sub = await reconcilePendingRazorpayOrder(user, targetOrderId, fallbackPlanId);
+    if (sub) {
+      return res.status(200).json({
+        status: 'paid',
+        paid: true,
+        subscription: sub,
+      });
+    }
+
+    return res.status(200).json({
+      status: 'pending',
+      paid: false,
+      subscription: buildSubscriptionPayload(user),
+    });
+  } catch (error) {
+    console.error('❌ Razorpay Check Order Status Error:', error);
+    res.status(500).json({ status: 'error', message: error.message || 'Failed to check order status' });
+  }
+});
+
+// 5.4 Razorpay: Server-to-Server Webhook (Optional safety net if RAZORPAY_WEBHOOK_SECRET is set in .env)
+app.post('/api/clicker-subscription/webhook', async (req, res) => {
+  try {
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (webhookSecret) {
+      const receivedSig = req.headers['x-razorpay-signature'];
+      const payloadStr = req.rawBody || JSON.stringify(req.body);
+      const expectedSig = crypto
+        .createHmac('sha256', webhookSecret)
+        .update(payloadStr)
+        .digest('hex');
+
+      if (!receivedSig || receivedSig !== expectedSig) {
+        return res.status(400).json({ status: 'error', message: 'Invalid webhook signature' });
+      }
+    }
+
+    const event = req.body?.event;
+    if (event === 'payment.captured' || event === 'order.paid') {
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      const orderEntity = req.body?.payload?.order?.entity;
+      const orderId = paymentEntity?.order_id || orderEntity?.id;
+      const paymentId = paymentEntity?.id || '';
+      const notes = paymentEntity?.notes || orderEntity?.notes || {};
+
+      if (orderId) {
+        const record = await ClickerPayment.findOne({ razorpayOrderId: orderId });
+        const driverId = notes.driver_id || record?.driverId;
+        const planId = notes.plan_id || record?.planId;
+        if (driverId && planId && CLICKER_PLANS[planId]) {
+          const user = await User.findOne({
+            $or: [{ autoClickerId: driverId }, { phone: driverId }, { uid: driverId }]
+          });
+          if (user) {
+            await activateSubscriptionFromOrder(user, planId, orderId, paymentId, '');
+          }
+        }
+      }
+    }
+
+    res.status(200).json({ status: 'ok' });
+  } catch (error) {
+    console.error('❌ Razorpay Webhook Error:', error);
+    res.status(500).json({ status: 'error', message: error.message });
   }
 });
 
