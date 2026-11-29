@@ -13,9 +13,11 @@
     "dotenv": "^18.0.10",
     "express": "^5.2.1",
     "firebase-admin": "^14.2.0",
+    "jsqr": "^1.4.0",
     "mongodb": "^7.3.0",
     "mongoose": "^9.7.0",
     "multer": "^2.2.0",
+    "pngjs": "^7.0.0",
     "razorpay": "^2.9.8",
     "socket.io": "^4.8.3"
   },

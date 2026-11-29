@@ -11,6 +11,9 @@ const mongoose = require('mongoose');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const https = require('https');
+const { PNG } = require('pngjs');
+const jsQR = require('jsqr');
 const Razorpay = require('razorpay');
 const admin = require('firebase-admin');
 const { getMessaging } = require('firebase-admin/messaging');
@@ -4320,6 +4323,45 @@ app.post('/api/clicker-subscription/webhook', async (req, res) => {
   }
 });
 
+// Helper: Fetch Razorpay QR poster PNG and decode raw UPI QR payload (upi://pay?...)
+function fetchBufferWithRedirects(targetUrl, maxRedirects = 4) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(targetUrl, { timeout: 8000 }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && maxRedirects > 0) {
+        res.resume();
+        return resolve(fetchBufferWithRedirects(res.headers.location, maxRedirects - 1));
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode} fetching QR image`));
+      }
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Timeout fetching QR image'));
+    });
+  });
+}
+
+async function extractQrStringFromImageUrl(imageUrl) {
+  if (!imageUrl) return '';
+  try {
+    const buf = await fetchBufferWithRedirects(imageUrl);
+    const png = PNG.sync.read(buf);
+    const decoded = jsQR(new Uint8ClampedArray(png.data), png.width, png.height, {
+      inversionAttempts: 'attemptBoth',
+    });
+    return decoded?.data || '';
+  } catch (err) {
+    console.warn('[Razorpay:QR] Could not decode qr_string from image_url (fallback to image_url):', err.message);
+    return '';
+  }
+}
+
 // 5.5 Razorpay Dynamic QR: Create Single-Use UPI QR (Pay via Another Phone)
 app.post('/api/clicker-subscription/create-qr', async (req, res) => {
   try {
@@ -4368,11 +4410,14 @@ app.post('/api/clicker-subscription/create-qr', async (req, res) => {
       status: 'created',
     });
 
-    console.log(`[Razorpay:QR] Created QR ${qr.id} for driver=${canonicalDriverId}, plan=${plan.id} (₹${plan.amountRupees})`);
+    const qrString = await extractQrStringFromImageUrl(qr.image_url);
+
+    console.log(`[Razorpay:QR] Created QR ${qr.id} for driver=${canonicalDriverId}, plan=${plan.id} (₹${plan.amountRupees}), decodedQrString=${Boolean(qrString)}`);
     res.status(200).json({
       status: 'success',
       qr_id: qr.id,
       image_url: qr.image_url,
+      qr_string: qrString,
       amount: plan.amountRupees,
       amount_paise: plan.amountPaise,
       close_by: qr.close_by || closeBy,
