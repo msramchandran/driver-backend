@@ -4545,6 +4545,11 @@ app.post('/api/admin/force-update-all-clickers', async (req, res) => {
 });
 
 // =====================================================
+// 🟣 SIKKITHU (KANNADA) ISOLATED ROUTES & SOCKET NAMESPACE
+// =====================================================
+require('./routes/sikkithuRoutes')(app, io, { razorpayInstance, CLICKER_PLANS });
+
+// =====================================================
 // 🔚 SERVER START
 // =====================================================
 const PORT = process.env.PORT || 3000;
