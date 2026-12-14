@@ -4550,6 +4550,11 @@ app.post('/api/admin/force-update-all-clickers', async (req, res) => {
 require('./routes/sikkithuRoutes')(app, io, { razorpayInstance, CLICKER_PLANS });
 
 // =====================================================
+// 🟠 SPARSHGATI (MUMBAI HINDI) ISOLATED ROUTES & SOCKET NAMESPACE
+// =====================================================
+require('./routes/sparshgatiRoutes')(app, io, { razorpayInstance, CLICKER_PLANS });
+
+// =====================================================
 // 🔚 SERVER START
 // =====================================================
 const PORT = process.env.PORT || 3000;
